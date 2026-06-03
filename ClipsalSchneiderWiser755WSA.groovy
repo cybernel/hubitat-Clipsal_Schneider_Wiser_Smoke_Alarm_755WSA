@@ -1,25 +1,18 @@
 /**
  * Clipsal / Schneider Electric Wiser Smoke Alarm 755WSA Zigbee Driver
- *
- * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
- * in compliance with the License. You may obtain a copy of the License at:
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- *  Unless required by applicable law or agreed to in writing, software distributed under the License is distributed
- *  on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License
- *  for the specific language governing permissions and limitations under the License.
  */
 
 import hubitat.zigbee.clusters.iaszone.ZoneStatus
 
 metadata {
-    definition (name: "Clipsal/Schneider Wiser Smoke Alarm 755WSA", namespace: "custom", author: "cybernel") {
+    definition (name: "Clipsal/Schneider Wiser Smoke Alarm 755WSA", namespace: "custom", author: "Hermes/Cybernel") {
         capability "SmokeDetector"
         capability "Battery"
         capability "Refresh"
         capability "Configuration"
-        
+        capability "TamperAlert"
+        capability "Sensor"
+
         attribute "lifetime", "number"
         attribute "heat", "string"
         attribute "batteryVoltage", "number"
@@ -51,16 +44,16 @@ def parse(String description) {
         descMap = zigbee.parseDescriptionAsMap(description)
         if (settings.logEnable != false) log.debug "Parsed description map: ${descMap}"
         
-        if (descMap?.cluster == "0500" && descMap.attrInt == 0x0002) { // Zone Status
-            return parseZoneStatusHex(descMap.value)
-        } else if (descMap?.cluster == "0402" && descMap.attrInt == 0x0000) { // Temperature Measurement
-            return parseTemperature(descMap.value)
-        } else if (descMap?.cluster == "0001" && descMap.attrInt == 0x0020) { // Battery Voltage
-            return parseBatteryVoltage(descMap.value)
-        } else if (descMap?.cluster == "0001" && descMap.attrInt == 0x0021) { // Battery %
-            return parseBatteryPercent(descMap.value)
-        } else if (descMap?.cluster == "FC04") { // Custom Schneider Cluster
-            return parseCustomCluster(descMap.attrInt, descMap.value)
+        if (descMap?.isClusterSpecific == false && (descMap?.command == "01" || descMap?.command == "0A")) {
+            if (descMap?.cluster == "0500" && descMap.attrInt == 0x0002) { // Zone Status
+                return parseZoneStatusHex(descMap.value)
+            } else if (descMap?.cluster == "0001" && descMap.attrInt == 0x0020) { // Battery Voltage
+                return parseBatteryVoltage(descMap.value)
+            } else if (descMap?.cluster == "0001" && descMap.attrInt == 0x0021) { // Battery %
+                return parseBatteryPercent(descMap.value)
+            } else if (descMap?.cluster == "FC04") { // Custom Schneider Cluster
+                return parseCustomCluster(descMap.attrInt, descMap.value)
+            }
         }
     }
     return []
@@ -74,7 +67,6 @@ private parseIasMessage(String description) {
 
 private parseZoneStatusHex(String hexValue) {
     int val = Integer.parseInt(hexValue, 16)
-    // Create Hubitat ZoneStatus object by passing the integer value
     ZoneStatus zs = new ZoneStatus(val)
     if (settings.logEnable != false) log.debug "Parsed hex ZoneStatus: Alarm1=${zs.isAlarm1Set()}, Alarm2=${zs.isAlarm2Set()}, Tamper=${zs.isTamperSet()}, Battery=${zs.isBatterySet()}"
     return translateZoneStatus(zs)
@@ -83,22 +75,18 @@ private parseZoneStatusHex(String hexValue) {
 private translateZoneStatus(ZoneStatus zs) {
     def results = []
     
-    // Smoke Detection (Alarm 1)
     def smokeVal = zs.isAlarm1Set() ? "detected" : "clear"
     results << createEvent(name: "smoke", value: smokeVal, descriptionText: "${device.displayName} smoke is ${smokeVal}")
     if (settings.txtEnable != false) log.info "${device.displayName} smoke is ${smokeVal}"
     
-    // Heat Detection (Alarm 2)
     def heatVal = zs.isAlarm2Set() ? "detected" : "clear"
     results << createEvent(name: "heat", value: heatVal, descriptionText: "${device.displayName} heat is ${heatVal}")
     if (settings.txtEnable != false) log.info "${device.displayName} heat is ${heatVal}"
     
-    // Tamper
     def tamperVal = zs.isTamperSet() ? "detected" : "clear"
     results << createEvent(name: "tamper", value: tamperVal, descriptionText: "${device.displayName} tamper is ${tamperVal}")
     if (settings.txtEnable != false) log.info "${device.displayName} tamper is ${tamperVal}"
     
-    // Battery Low (IAS report)
     def battLowVal = zs.isBatterySet() ? "detected" : "clear"
     results << createEvent(name: "batteryLow", value: battLowVal, descriptionText: "${device.displayName} batteryLow is ${battLowVal}")
     if (settings.txtEnable != false) log.info "${device.displayName} batteryLow is ${battLowVal}"
@@ -108,29 +96,11 @@ private translateZoneStatus(ZoneStatus zs) {
     return results
 }
 
-private parseTemperature(String hexValue) {
-    int tempInt = Integer.parseInt(hexValue, 16)
-    if (tempInt > 32767) tempInt -= 65536
-    BigDecimal tempVal = tempInt / 100.0
-    
-    def scale = location.temperatureScale ?: "C"
-    if (scale == "F") {
-        tempVal = (tempVal * 1.8) + 32
-        tempVal = tempVal.setScale(1, BigDecimal.ROUND_HALF_UP)
-    } else {
-        tempVal = tempVal.setScale(1, BigDecimal.ROUND_HALF_UP)
-    }
-    
-    if (settings.txtEnable != false) log.info "${device.displayName} Temperature is ${tempVal}°${scale}"
-    return [createEvent(name: "temperature", value: tempVal, unit: "°${scale}", descriptionText: "${device.displayName} temperature is ${tempVal}°${scale}")]
-}
-
 private parseBatteryVoltage(String hexValue) {
     int val = Integer.parseInt(hexValue, 16)
     BigDecimal volts = val / 10.0
     if (settings.txtEnable != false) log.info "${device.displayName} Battery Voltage is ${volts}V"
     
-    // Convert voltage to percentage assuming Max=3.0V, Min=2.5V
     BigDecimal maxVolts = 3.0
     BigDecimal minVolts = 2.5
     BigDecimal pct = Math.min(100, Math.max(0, Math.round((volts - minVolts) / (maxVolts - minVolts) * 100)))
@@ -174,46 +144,23 @@ private parseCustomCluster(int attrInt, String hexValue) {
     return results
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def refresh() {
-    if (settings.logEnable != false) {
-        log.debug "refresh()..."
-        try {
-            def methods = hubitat.zigbee.clusters.iaszone.ZoneStatus.methods.collect { "${it.name}(${it.parameterTypes*.name.join(', ')})" }
-            log.debug "ZoneStatus methods: " + methods.join(", ")
-        } catch (e) {
-            log.error "Reflection failed: " + e
-        }
-    }
+    if (settings.logEnable != false) log.debug "refresh()..."
     def cmds = []
     
-    // Read standard clusters
     cmds += zigbee.readAttribute(0x0500, 0x0002) // IAS Zone Status
     cmds += zigbee.readAttribute(0x0001, 0x0020) // Battery Voltage
     cmds += zigbee.readAttribute(0x0001, 0x0021) // Battery %
-//    cmds += zigbee.readAttribute(0x0402, 0x0000) // Temperature
     
-    // Read custom cluster FC04 attributes
-    cmds += "he rattr 0x${device.deviceNetworkId} 0x14 0xFC04 0x0000 {105E}"
-    cmds += "he rattr 0x${device.deviceNetworkId} 0x14 0xFC04 0x0001 {105E}"
-    cmds += "he rattr 0x${device.deviceNetworkId} 0x14 0xFC04 0x0002 {105E}"
-    cmds += "he rattr 0x${device.deviceNetworkId} 0x14 0xFC04 0x0003 {105E}"
-    cmds += "he rattr 0x${device.deviceNetworkId} 0x14 0xFC04 0x0004 {105E}"
-    cmds += "he rattr 0x${device.deviceNetworkId} 0x14 0xFC04 0x0005 {105E}"
-    cmds += "he rattr 0x${device.deviceNetworkId} 0x14 0xFC04 0x0006 {105E}"
+    int ep = device.endpointId ? Integer.parseInt(device.endpointId, 16) : 20
+    
+    cmds += zigbee.readAttribute(0xFC04, 0x0000, [mfgCode: 0x105E, destEndpoint: ep]) // LED Brightness
+    cmds += zigbee.readAttribute(0xFC04, 0x0001, [mfgCode: 0x105E, destEndpoint: ep]) // Alarm Sound Level
+    cmds += zigbee.readAttribute(0xFC04, 0x0002, [mfgCode: 0x105E, destEndpoint: ep]) // Alarm Sound Mode
+    cmds += zigbee.readAttribute(0xFC04, 0x0003, [mfgCode: 0x105E, destEndpoint: ep]) // Remaining Lifetime
+    cmds += zigbee.readAttribute(0xFC04, 0x0004, [mfgCode: 0x105E, destEndpoint: ep]) // Hush Duration
+    cmds += zigbee.readAttribute(0xFC04, 0x0005, [mfgCode: 0x105E, destEndpoint: ep]) // Test Mode
+    cmds += zigbee.readAttribute(0xFC04, 0x0006, [mfgCode: 0x105E, destEndpoint: ep]) // Silence Mode
     
     return cmds
 }
@@ -222,20 +169,17 @@ def configure() {
     if (settings.txtEnable != false) log.info "configure()..."
     def cmds = []
     
-    // Enroll response
     cmds += zigbee.enrollResponse()
     
-    // ZDO bindings
-    cmds += "zdo bind 0x${device.deviceNetworkId} 0x14 0x01 0x0500 {${device.zigbeeId}} {}"
-    cmds += "zdo bind 0x${device.deviceNetworkId} 0x14 0x01 0x0001 {${device.zigbeeId}} {}"
-    cmds += "zdo bind 0x${device.deviceNetworkId} 0x14 0x01 0x0402 {${device.zigbeeId}} {}"
-    cmds += "zdo bind 0x${device.deviceNetworkId} 0x14 0x01 0xFC04 {${device.zigbeeId}} {}"
+    def epStr = device.endpointId ?: "14"
     
-    // Reporting configuration
+    cmds += "zdo bind 0x${device.deviceNetworkId} 0x${epStr} 0x01 0x0500 {${device.zigbeeId}} {}"
+    cmds += "zdo bind 0x${device.deviceNetworkId} 0x${epStr} 0x01 0x0001 {${device.zigbeeId}} {}"
+    cmds += "zdo bind 0x${device.deviceNetworkId} 0x${epStr} 0x01 0xFC04 {${device.zigbeeId}} {}"
+    
     cmds += zigbee.configureReporting(0x0500, 0x0002, 0x19, 0, 3600, 0x00) // IAS ZoneStatus change
     cmds += zigbee.configureReporting(0x0001, 0x0020, 0x20, 3600, 21600, 0x01) // Battery Volts
     cmds += zigbee.configureReporting(0x0001, 0x0021, 0x20, 3600, 21600, 0x01) // Battery %
-//    cmds += zigbee.configureReporting(0x0402, 0x0000, 0x29, 30, 3600, 0x0032) // Temperature change of 0.5C
     
     cmds += refresh()
     return cmds
@@ -244,11 +188,23 @@ def configure() {
 def updated() {
     if (settings.logEnable != false) log.debug "updated()..."
     
-    // Initialize state attributes if they don't exist yet
     if (device.currentValue("heat") == null) {
         sendEvent(name: "heat", value: "clear", descriptionText: "Initializing heat alarm state to clear")
     }
     if (device.currentValue("batteryVoltage") == null) {
         sendEvent(name: "batteryVoltage", value: 3.0, unit: "V", descriptionText: "Initializing batteryVoltage state to 3.0V")
     }
+    if (device.currentValue("tamper") == null) {
+        sendEvent(name: "tamper", value: "clear", descriptionText: "Initializing tamper state to clear")
+    }
+    
+    if (settings.logEnable == true) {
+        if (settings.logEnable != false) log.info "Debug logging will automatically turn off in 30 minutes (1800s)."
+        runIn(1800, "logsOff")
+    }
+}
+
+def logsOff() {
+    log.warn "debug logging disabled..."
+    device.updateSetting("logEnable", [value: "false", type: "bool"])
 }
